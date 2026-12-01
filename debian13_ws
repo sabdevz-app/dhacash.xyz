@@ -606,7 +606,7 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
 
-cat << 'EOM' > /usr/local/bin/db13vpn-monitor.sh
+cat << 'EOM' > /usr/local/bin/vpn-monitor.sh
 #!/bin/bash
 service=$1
 ip=$(curl -s --max-time 5 https://api.ipify.org || hostname -I | awk '{print $1}')
@@ -683,27 +683,24 @@ if [[ $service == "openvpn" ]] || [[ $service == "aio" ]]; then
 
         hysteria_v1_online=0
         hysteria_active_users=""
-        if [ "$udphysteria" = "active" ]; then
-            if command -v curl >/dev/null 2>&1; then
-                metrics=$(curl -s --max-time 2 http://127.0.0.1:5665/metrics 2>/dev/null)
-                if [ -n "$metrics" ]; then
-                    auth_tokens=$(echo "$metrics" | grep -E 'hysteria_active_conn\{auth="[^"]+"\}' | awk '$2>0 {print $1}' | sed -E 's/.*auth="([^"]+)".*/\1/')
-                    for token in $auth_tokens; do
-                        decoded=$(echo "$token" | base64 -d 2>/dev/null)
-                        u=$(echo "$decoded" | cut -d':' -f1)
-                        if [ -n "$u" ]; then
-                            hysteria_active_users="$hysteria_active_users $u"
-                        fi
-                    done
+        metrics=$(curl -s --max-time 3 http://127.0.0.1:5665/metrics 2>/dev/null)
+        if [ -n "$metrics" ]; then
+            auth_tokens=$(echo "$metrics" | grep 'auth="' | sed -E 's/.*auth="([^"]+)".*/\1/' | sort -u)
+            for token in $auth_tokens; do
+                [ -z "$token" ] && continue
+                decoded=$(echo "$token" | base64 -d 2>/dev/null)
+                u=$(echo "$decoded" | cut -d':' -f1)
+                if [ -n "$u" ]; then
+                    hysteria_active_users="$hysteria_active_users $u"
                 fi
-            fi
+            done
+        fi
 
-            hysteria_user_count=$(echo "$hysteria_active_users" | xargs -n1 2>/dev/null | grep -v '^$' | sort -u | wc -l)
-            if [ "$hysteria_user_count" -gt 0 ]; then
-                hysteria_v1_online=$hysteria_user_count
-            else
-                hysteria_v1_online=$(ss -un 2>/dev/null | awk -v p=":$hysteria_port" '$5 ~ (p"$") && $1 != "UNCONN" {c++} END {print c+0}')
-            fi
+        hysteria_user_count=$(echo "$hysteria_active_users" | xargs -n1 2>/dev/null | grep -v '^$' | sort -u | wc -l)
+        if [ "$hysteria_user_count" -gt 0 ]; then
+            hysteria_v1_online=$hysteria_user_count
+        else
+            hysteria_v1_online=$(ss -un 2>/dev/null | awk -v p=":$hysteria_port" '$5 ~ (p"$") && $1 != "UNCONN" {c++} END {print c+0}')
         fi
 
         total_hysteria=$hysteria_v1_online
@@ -725,7 +722,9 @@ if [[ $service == "openvpn" ]] || [[ $service == "aio" ]]; then
 
         current_time=$(date '+%Y-%m-%d %H:%M:%S')
         current_ts=$(date +%s)
-        all_online_users=$(echo "$active_ssh_users $ovpn_online_list $hysteria_active_users $xray_active_users" | xargs -n1 2>/dev/null | grep -vE '^(|Common Name|UNDEF|root|nobody|daemon|NULL)$' | sort -u)
+
+        recent_active_users=$(run_mysql -sN -e "SELECT user_name FROM users WHERE (is_connected=1 OR device_connected=1 OR login_status='online') AND last_active_time >= NOW() - INTERVAL 3 MINUTE AND (active_address='$ip' OR active_address IS NULL OR active_address='');" 2>/dev/null)
+        all_online_users=$(echo "$active_ssh_users $ovpn_online_list $hysteria_active_users $xray_active_users $recent_active_users" | xargs -n1 2>/dev/null | grep -vE '^(|Common Name|UNDEF|root|nobody|daemon|NULL)$' | sort -u)
 
         if [ -z "$all_online_users" ]; then
             run_mysql -e "UPDATE users SET is_connected = 0, device_connected = 0, login_status = 'offline' WHERE active_address = '$ip';" 2>/dev/null
@@ -822,8 +821,8 @@ EOM
 wget "$BASE_URL/debian13/ws" -O /etc/.ws
 wget "$BASE_URL/debian13/hysteria" -O /etc/.hysteria
 
-dos2unix /usr/local/bin/db13vpn-monitor.sh
-chmod +x /usr/local/bin/db13vpn-monitor.sh
+dos2unix /usr/local/bin/vpn-monitor.sh
+chmod +x /usr/local/bin/vpn-monitor.sh
 chmod +x /etc/.ws
 chmod +x /etc/.hysteria 
 
@@ -883,7 +882,7 @@ EOF
 
     sed -i "s|mediatekvpn|$OBFS|g" /etc/hysteria/config.json
 
-    cat << 'EOM' > /etc/hysteria/.auth.sh
+cat << 'EOM' > /etc/hysteria/.auth.sh
 #!/bin/bash
 if [ -f /etc/openvpn/login/config.sh ]; then
     . /etc/openvpn/login/config.sh
@@ -904,23 +903,26 @@ PASSWORD=$(echo "$AUTH" | cut -d ":" -f 2)
 
 SERVER_IP=$(curl -s https://api.ipify.org || hostname -I | awk '{print $1}')
 
-Query="SELECT user_name FROM users WHERE user_name='$USERNAME' AND auth_vpn=md5('$PASSWORD') AND is_freeze='0' AND duration > 0"
-user_name=$(mysql --skip-ssl -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -sN -e "$Query" 2>/dev/null)
+safe_user_in=$(printf '%s' "$USERNAME" | sed "s/'/''/g")
+safe_pass_in=$(printf '%s' "$PASSWORD" | sed "s/'/''/g")
 
-if [ "$user_name" != "" ] && [ "$user_name" = "$USERNAME" ]; then
+Query="SELECT user_name FROM users WHERE LOWER(user_name)=LOWER('$safe_user_in') AND (auth_vpn=md5('$safe_pass_in') OR auth_vpn='$safe_pass_in' OR LOWER(auth_vpn)=LOWER('$safe_pass_in')) AND is_freeze='0' AND duration > 0 LIMIT 1;"
+user_name=$(mysql --skip-ssl -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -sN -e "$Query" 2>/dev/null | head -n 1)
+
+if [ -n "$user_name" ]; then
     datenow=$(date -u +"%Y-%m-%d %H:%M:%S")
     tm=$(date -u +%s)
-    safe_user=$(printf '%s' "$USERNAME" | sed "s/'/''/g")
+    safe_user=$(printf '%s' "$user_name" | sed "s/'/''/g")
     safe_server_ip=$(printf '%s' "$SERVER_IP" | sed "s/'/''/g")
 
     mysql --skip-ssl -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -e "UPDATE users SET is_connected='1', device_connected='1', is_activated='1', login_status='online', active_address='$safe_server_ip', active_date=IF(active_date IS NULL OR active_date='0000-00-00 00:00:00', '$datenow', active_date), last_active_time=NOW() WHERE user_name='$safe_user';" 2>/dev/null
 
-    bw_chk=$(mysql -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" --skip-column-name -e "SELECT COUNT(*) FROM bandwidth_logs WHERE username='$safe_user' AND status='online'" 2>/dev/null)
+    bw_chk=$(mysql --skip-ssl -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" --skip-column-name -e "SELECT COUNT(*) FROM bandwidth_logs WHERE username='$safe_user' AND status='online'" 2>/dev/null)
     if [ "${bw_chk:-0}" -eq 0 ]; then
         mysql --skip-ssl -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -e "INSERT INTO bandwidth_logs (server, server_ip, server_port, timestamp, ipaddress, since_connected, username, bytes_received, bytes_sent, bandwidth, time_in, status, time) VALUES ('Hysteria', '$safe_server_ip', '5666', '$tm', '$ADDR', '$datenow', '$safe_user', 0, 0, 0, '$tm', 'online', '$datenow')" 2>/dev/null
     fi
 
-    echo "user : $USERNAME"
+    echo "user : $user_name"
     echo 'authentication ok.'
     exit 0
 else
@@ -983,7 +985,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/db13vpn-monitor.sh openvpn
+ExecStart=/usr/local/bin/vpn-monitor.sh openvpn
 Restart=always
 RestartSec=5
 
