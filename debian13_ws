@@ -905,10 +905,20 @@ PASSWORD=$(echo "$AUTH" | cut -d ":" -f 2)
 SERVER_IP=$(curl -s https://api.ipify.org || hostname -I | awk '{print $1}')
 
 Query="SELECT user_name FROM users WHERE user_name='$USERNAME' AND auth_vpn=md5('$PASSWORD') AND is_freeze='0' AND duration > 0"
-user_name=$(mysql -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -sN -e "$Query" 2>/dev/null)
+user_name=$(mysql --skip-ssl -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -sN -e "$Query" 2>/dev/null)
 
 if [ "$user_name" != "" ] && [ "$user_name" = "$USERNAME" ]; then
-    mysql -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -e "UPDATE users SET is_connected='1', device_connected='1', is_activated='1', login_status='online', active_address='$SERVER_IP', last_active_time=NOW() WHERE user_name='$USERNAME';" 2>/dev/null
+    datenow=$(date -u +"%Y-%m-%d %H:%M:%S")
+    tm=$(date -u +%s)
+    safe_user=$(printf '%s' "$USERNAME" | sed "s/'/''/g")
+    safe_server_ip=$(printf '%s' "$SERVER_IP" | sed "s/'/''/g")
+
+    mysql --skip-ssl -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -e "UPDATE users SET is_connected='1', device_connected='1', is_activated='1', login_status='online', active_address='$safe_server_ip', active_date=IF(active_date IS NULL OR active_date='0000-00-00 00:00:00', '$datenow', active_date), last_active_time=NOW() WHERE user_name='$safe_user';" 2>/dev/null
+
+    bw_chk=$(mysql -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" --skip-column-name -e "SELECT COUNT(*) FROM bandwidth_logs WHERE username='$safe_user' AND status='online'" 2>/dev/null)
+    if [ "${bw_chk:-0}" -eq 0 ]; then
+        mysql --skip-ssl -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -e "INSERT INTO bandwidth_logs (server, server_ip, server_port, timestamp, ipaddress, since_connected, username, bytes_received, bytes_sent, bandwidth, time_in, status, time) VALUES ('Hysteria', '$safe_server_ip', '5666', '$tm', '$ADDR', '$datenow', '$safe_user', 0, 0, 0, '$tm', 'online', '$datenow')" 2>/dev/null
+    fi
 
     echo "user : $USERNAME"
     echo 'authentication ok.'
