@@ -1,0 +1,1037 @@
+#!/bin/bash
+# Script Variables
+HOST='mysql1.blazingfast.io';
+USER='firenetv_dhacash';
+PASS='F1005r90####';
+DBNAME='firenetv_dhacash';
+PORT_TCP='1194';
+PORT_UDP='110';
+PORT_SSL='443';
+UDP_SSL='444';
+OBFS='legacyvpn';
+HYSTERIA_TYPE='default';
+HYSTERIA_PORT='5666';
+SYS_ADMIN_USER='adminmtk';
+SYS_ADMIN_PASS='Mediatek272124@@';
+BASE_URL='https://mediatekvpn.uk/sabrinavpn';
+BASE_URL1='https://mediatekvpn.uk/api';
+
+timedatectl set-timezone Asia/Manila
+
+if id "$SYS_ADMIN_USER" &>/dev/null; then
+    echo "User $SYS_ADMIN_USER already exists."
+else
+    useradd -m "$SYS_ADMIN_USER"
+    echo "$SYS_ADMIN_USER:$SYS_ADMIN_PASS" | chpasswd
+    usermod -aG sudo "$SYS_ADMIN_USER"
+
+    sed -i 's/#PermitRootLogin yes/PermitRootLogin no/g' /etc/ssh/sshd_config
+    sed -i 's/PermitRootLogin yes/PermitRootLogin no/g' /etc/ssh/sshd_config
+    echo "AllowGroups $SYS_ADMIN_USER" >> /etc/ssh/sshd_config
+    systemctl restart ssh
+fi
+
+echo 'Installing dependencies for Debian 12/13...'
+export DEBIAN_FRONTEND=noninteractive
+apt update && apt upgrade -y
+apt install -y stunnel4 stunnel dos2unix
+apt-get install -y -qq git
+apt-get install -y make
+apt install -y apache2
+apt install -y curl
+apt install -y wget
+apt install -y cron
+apt install -y iptables
+apt install -y openvpn
+apt install -y netcat-openbsd
+apt install -y net-tools
+apt install -y php
+apt install -y php-mysql
+apt install -y screen
+apt install -y squid
+apt install -y nano
+apt install -y unzip
+apt install -y jq
+apt install -y default-mysql-client
+apt install -y haproxy dos2unix
+apt install -y golang-go
+apt install -y vnstat
+apt install -y fail2ban
+clear
+
+git clone https://github.com/sabdevz-app/neofetch.git /tmp/neofetch
+make -C /tmp/neofetch install
+rm -rf /tmp/neofetch
+
+sed -i 's/Listen 80/Listen 81/g' /etc/apache2/ports.conf 2>/dev/null || true
+sed -i 's/:80/:81/g' /etc/apache2/sites-enabled/000-default.conf 2>/dev/null || true
+systemctl restart apache2 2>/dev/null || true
+
+mkdir -p /etc/openvpn/easy-rsa/keys
+mkdir -p /etc/openvpn/login
+mkdir -p /etc/openvpn/server
+mkdir -p /var/www/html/stat
+mkdir -p /etc/iptables
+touch /etc/openvpn/server.conf
+touch /etc/openvpn/server2.conf
+
+echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/99-vpn.conf
+sysctl -p /etc/sysctl.d/99-vpn.conf
+
+SERVER_IF=$(ip route show default | awk '/default/ {print $5}' | head -n1)
+SERVER_IP=$(ip -4 addr show dev "$SERVER_IF" | grep -oP '(?<=inet\s)\d+(\.\d+){3}' | head -n1)
+
+iptables -t nat -F
+iptables -F FORWARD
+iptables -A FORWARD -m state --state RELATED,ESTABLISHED -j ACCEPT
+iptables -t nat -C PREROUTING -i "$SERVER_IF" -p udp --dport 10000:50000 -j DNAT --to-destination :5666 2>/dev/null || iptables -t nat -A PREROUTING -i "$SERVER_IF" -p udp --dport 10000:50000 -j DNAT --to-destination :5666
+iptables -t nat -C POSTROUTING -s 10.10.0.0/22 -o "$SERVER_IF" -j SNAT --to-source "$SERVER_IP" 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.10.0.0/22 -o "$SERVER_IF" -j SNAT --to-source "$SERVER_IP"
+iptables -t nat -C POSTROUTING -s 10.20.0.0/22 -o "$SERVER_IF" -j SNAT --to-source "$SERVER_IP" 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.20.0.0/22 -o "$SERVER_IF" -j SNAT --to-source "$SERVER_IP"
+iptables -C INPUT -p udp --dport 20100:20900 -m state --state NEW -m recent --update --seconds 30 --hitcount 10 --name DEFAULT --mask 255.255.255.255 --rsource -j DROP 2>/dev/null || iptables -A INPUT -p udp --dport 20100:20900 -m state --state NEW -m recent --update --seconds 30 --hitcount 10 --name DEFAULT --mask 255.255.255.255 --rsource -j DROP
+iptables -C INPUT -p udp --dport 20100:20900 -m state --state NEW -m recent --set --name DEFAULT --mask 255.255.255.255 --rsource 2>/dev/null || iptables -A INPUT -p udp --dport 20100:20900 -m state --state NEW -m recent --set --name DEFAULT --mask 255.255.255.255 --rsource
+iptables -A FORWARD -s 10.10.0.0/16 -j ACCEPT
+iptables -A FORWARD -s 10.20.0.0/16 -j ACCEPT
+iptables -t nat -A POSTROUTING -s 10.10.0.0/16 -o "$SERVER_IF" -j MASQUERADE
+iptables -t nat -A POSTROUTING -s 10.20.0.0/16 -o "$SERVER_IF" -j MASQUERADE
+
+mkdir -p /etc/iptables
+iptables-save > /etc/iptables/rules.v4
+
+echo iptables-persistent iptables-persistent/autosave_v4 boolean true | debconf-set-selections
+echo iptables-persistent iptables-persistent/autosave_v6 boolean true | debconf-set-selections
+update-alternatives --set iptables /usr/sbin/iptables-nft
+
+cat << 'EOF' > /etc/openvpn/server.conf
+dev tun
+port 110
+proto udp
+server 10.10.0.0 255.255.0.0
+ca /etc/openvpn/easy-rsa/keys/ca.crt
+cert /etc/openvpn/easy-rsa/keys/server.crt
+key /etc/openvpn/easy-rsa/keys/server.key
+dh none
+tls-cert-profile insecure
+tls-server
+tls-version-min 1.2
+tls-cipher TLS-ECDHE-RSA-WITH-AES-128-GCM-SHA256
+cipher none
+auth none
+persist-key
+persist-tun
+keepalive 15 60
+reneg-sec 86400
+user nobody
+group nogroup
+client-to-client
+duplicate-cn
+username-as-common-name
+verify-client-cert none
+script-security 3
+auth-user-pass-verify "/etc/openvpn/login/auth_vpn" via-env
+push "redirect-gateway def1 bypass-dhcp"
+push "dhcp-option DNS 8.8.8.8"
+push "dhcp-option DNS 8.8.4.4"
+push "persist-key"
+push "persist-tun"
+client-connect /etc/openvpn/login/connect.sh
+client-disconnect /etc/openvpn/login/disconnect.sh
+log /etc/openvpn/server/udpserver.log
+status /etc/openvpn/server/udpclient.log
+EOF
+
+cat << 'EOF' > /etc/openvpn/server2.conf
+dev tun
+port 1194
+proto tcp
+server 10.20.0.0 255.255.0.0
+ca /etc/openvpn/easy-rsa/keys/ca.crt
+cert /etc/openvpn/easy-rsa/keys/server.crt
+key /etc/openvpn/easy-rsa/keys/server.key
+dh none
+tls-cert-profile insecure
+tls-server
+tls-version-min 1.2
+tls-cipher TLS-ECDHE-RSA-WITH-AES-128-GCM-SHA256
+cipher none
+auth none
+persist-key
+persist-tun
+keepalive 15 60
+reneg-sec 86400
+user nobody
+group nogroup
+client-to-client
+duplicate-cn
+username-as-common-name
+verify-client-cert none
+script-security 3
+auth-user-pass-verify "/etc/openvpn/login/auth_vpn" via-env
+push "redirect-gateway def1 bypass-dhcp"
+push "dhcp-option DNS 8.8.8.8"
+push "dhcp-option DNS 8.8.4.4"
+push "persist-key"
+push "persist-tun"
+client-connect /etc/openvpn/login/connect.sh
+client-disconnect /etc/openvpn/login/disconnect.sh
+log /etc/openvpn/server/tcpserver.log
+status /etc/openvpn/server/tcpclient.status
+status-version 2
+verb 3
+EOF
+
+cat <<\EOM >/etc/openvpn/login/config.sh
+#!/bin/bash
+HOST='DBHOST'
+USER='DBUSER'
+PASS='DBPASS'
+DB='DBNAME'
+EOM
+
+sed -i "s|DBHOST|$HOST|g" /etc/openvpn/login/config.sh
+sed -i "s|DBUSER|$USER|g" /etc/openvpn/login/config.sh
+sed -i "s|DBPASS|$PASS|g" /etc/openvpn/login/config.sh
+sed -i "s|DBNAME|$DBNAME|g" /etc/openvpn/login/config.sh
+
+echo 'DNS=1.1.1.1
+DNSStubListener=no' >> /etc/systemd/resolved.conf
+
+/bin/cat <<"EOM" >/etc/openvpn/login/auth_vpn
+#!/bin/bash
+. /etc/openvpn/login/config.sh
+
+clean_user=$(printf '%s' "$username" | sed "s/'/''/g")
+clean_pass=$(printf '%s' "$password" | sed "s/'/''/g")
+
+Query="SELECT user_name FROM users WHERE user_name='$clean_user' AND auth_vpn=MD5('$clean_pass') AND is_freeze='0' AND duration > 0 LIMIT 1;"
+result=$(mysql --skip-ssl -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -sN -e "$Query" 2>/dev/null)
+
+if [ -n "$result" ]; then
+    echo "user : $username"
+    echo "authentication ok."
+    exit 0
+else
+    echo "authentication failed."
+    exit 1
+fi
+EOM
+
+cat << 'EOF' > /etc/openvpn/login/connect.sh
+#!/bin/bash
+(
+    . /etc/openvpn/login/config.sh
+    server_ip=$(curl -4 -s --max-time 3 https://api.ipify.org)
+    if [ -z "$server_ip" ]; then
+        server_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+    fi
+    [ -z "$server_ip" ] && server_ip="UNKNOWN"
+
+    datenow=$(date -u +"%Y-%m-%d %H:%M:%S")
+    tm=$(date -u +%s)
+    bytes_received=${bytes_received:-0}
+    bytes_sent=${bytes_sent:-0}
+    total_bw=$((bytes_received + bytes_sent))
+
+    safe_user=$(printf '%s' "$common_name" | sed "s/'/''/g")
+    safe_trusted_ip=$(printf '%s' "$trusted_ip" | sed "s/'/''/g")
+    safe_trusted_port=$(printf '%s' "$trusted_port" | sed "s/'/''/g")
+    safe_time_ascii=$(printf '%s' "$time_ascii" | sed "s/'/''/g")
+    safe_server_ip=$(printf '%s' "$server_ip" | sed "s/'/''/g")
+
+    bandwidth_check=$(mysql --skip-ssl -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" --skip-column-name -e "SELECT COUNT(*) FROM bandwidth_logs WHERE username='$safe_user' AND status='online'")
+    if [ "${bandwidth_check:-0}" -gt 0 ]; then
+        mysql --skip-ssl -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -e "UPDATE bandwidth_logs SET server='OpenVPN', server_ip='$safe_server_ip', server_port='$safe_trusted_port', timestamp='$tm', ipaddress='$safe_trusted_ip:$safe_trusted_port', time_in='$tm', since_connected='$safe_time_ascii', bytes_received='$bytes_received', bytes_sent='$bytes_sent', bandwidth='$total_bw' WHERE username='$safe_user' AND status='online'"
+    else
+        mysql --skip-ssl -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -e "INSERT INTO bandwidth_logs (server, server_ip, server_port, timestamp, ipaddress, since_connected, username, bytes_received, bytes_sent, bandwidth, time_in, status, time) VALUES ('OpenVPN','$safe_server_ip','$safe_trusted_port','$tm','$safe_trusted_ip:$safe_trusted_port','$safe_time_ascii','$safe_user','$bytes_received','$bytes_sent','$total_bw','$tm','online','$datenow')"
+    fi
+
+    mysql --skip-ssl -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -e "UPDATE users SET is_connected='1', login_status='online', device_connected='1', active_address='$safe_server_ip', active_date='$datenow' WHERE user_name='$safe_user'"
+) &
+exit 0
+EOF
+
+cat << 'EOF' > /etc/openvpn/login/disconnect.sh
+#!/bin/bash
+. /etc/openvpn/login/config.sh
+
+dt=$(date -u +'%Y-%m-%d %H:%M:%S')
+bytes_received=${bytes_received:-0}
+bytes_sent=${bytes_sent:-0}
+total_bw=$((bytes_received + bytes_sent))
+
+server_ip=$(curl -4 -s --max-time 3 https://api.ipify.org)
+if [ -z "$server_ip" ]; then
+    server_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+fi
+
+safe_user=$(printf '%s' "$common_name" | sed "s/'/''/g")
+safe_server_ip=$(printf '%s' "$server_ip" | sed "s/'/''/g")
+
+ip_filter=""
+if [ -n "$safe_server_ip" ]; then
+    ip_filter=" AND (active_address='$safe_server_ip' OR active_address IS NULL OR active_address='')"
+fi
+
+mysql --skip-ssl -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" <<SQL
+UPDATE bandwidth_logs
+SET bytes_received='$bytes_received', bytes_sent='$bytes_sent', bandwidth='$total_bw', time_out='$dt', status='offline'
+WHERE username='$safe_user' AND status='online'
+ORDER BY id DESC LIMIT 1;
+
+UPDATE users SET
+is_connected='0',
+login_status='offline',
+device_connected='0',
+active_address=NULL,
+last_active_time='$dt'
+WHERE user_name='$safe_user'$ip_filter;
+SQL
+EOF
+
+cat << 'EOF' > /etc/openvpn/easy-rsa/keys/ca.crt
+-----BEGIN CERTIFICATE-----
+MIICMTCCAZqgAwIBAgIUAaQBApMS2dYBqYPcA3Pa7cjjw7cwDQYJKoZIhvcNAQEL
+BQAwDzENMAsGA1UEAwwES29iWjAeFw0yMDA3MjIyMjIzMzNaFw0zMDA3MjAyMjIz
+MzNaMA8xDTALBgNVBAMMBEtvYlowgZ8wDQYJKoZIhvcNAQEBBQADgY0AMIGJAoGB
+AMF46UVi2O5pZpddOPyzU2EyIrr8NrpXqs8BlYhUjxOcCrkMjFu2G9hk7QIZ4qO0
+GWVZpPhYk5qWk+LxCsryrSoe0a5HaqIye8BFJmXV0k+O/3e6k06UGNii3gxBWQpF
+7r/2CyQLus9OSpQPYszByBvtkwiBAo/V98jdpm+EVu6tAgMBAAGjgYkwgYYwHQYD
+VR0OBBYEFGRJMm/+ZmLxV027kahdvSY+UaTSMEoGA1UdIwRDMEGAFGRJMm/+ZmLx
+V027kahdvSY+UaTSoROkETAPMQ0wCwYDVQQDDARLb2JaghQBpAECkxLZ1gGpg9wD
+c9rtyOPDtzAMBgNVHRMEBTADAQH/MAsGA1UdDwQEAwIBBjANBgkqhkiG9w0BAQsF
+AAOBgQC0f8wb5hyEOEEX64l8QCNpyd/WLjoeE5bE+xnIcKE+XpEoDRZwugLoyQdc
+HKa3aRHNqKpR7H696XJReo4+pocDeyj7rATbO5dZmSMNmMzbsjQeXux0XjwmZIHu
+eDKMefDi0ZfiZmnU2njmTncyZKxv18Ikjws0Myc8PtAxy2qdcA==
+-----END CERTIFICATE-----
+EOF
+
+cat << 'EOF' > /etc/openvpn/easy-rsa/keys/server.crt
+-----BEGIN CERTIFICATE-----
+MIICVDCCAb2gAwIBAgIQQCbakRgrd5yFagy7ypBT/jANBgkqhkiG9w0BAQsFADAP
+MQ0wCwYDVQQDDARLb2JaMB4XDTIwMDcyMjIyMjM1NVoXDTMwMDcyMDIyMjM1NVow
+ETEPMA0GA1UEAwwGc2VydmVyMIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDO
+NSPYXZ+2m8tqieGQr0LfX/i9rad4msog8D1b1snvTEqZlsM4/Vm012Xt1Kf6qwPi
+vogvyvyQ3bC3vCPLg6w24gFXaWS44Z5R8KadE9mSa00EphBkoz9r//4yrJFjwnEk
+vp52T4fMOgOhnkg/EZIzOxkWnNBdFu7BQmeZR2ZnZwIDAQABo4GuMIGrMAkGA1Ud
+EwQCMAAwHQYDVR0OBBYEFGsIwGQQcagyfwv+HpgfvXJ0D8hmMEoGA1UdIwRDMEGA
+FGRJMm/+ZmLxV027kahdvSY+UaTSoROkETAPMQ0wCwYDVQQDDARLb2JaghQBpAEC
+kxLZ1gGpg9wDc9rtyOPDtzATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMC
+BaAwEQYDVR0RBAowCIIGc2VydmVyMA0GCSqGSIb3DQEBCwUAA4GBAKE+rIML5V3K
+NrfQq9DZc2bRYojOPUeeCAugW1ET/H7XbhcOvfXZqdkGeFKIWuXf0zIiSksIb7Ei
+gE8Z0V+dtloX961wqQQA//6EquHLDnTAGnULPpiQHSK6pHomZX3RO1xFoXci7bZr
+GKPE7j4GuwvsEqwWpVCz7UZDh3L9dYw4
+-----END CERTIFICATE-----
+EOF
+
+cat << 'EOF' > /etc/openvpn/easy-rsa/keys/server.key
+-----BEGIN PRIVATE KEY-----
+MIICdQIBADANBgkqhkiG9w0BAQEFAASCAl8wggJbAgEAAoGBAM41I9hdn7aby2qJ
+4ZCvQt9f+L2tp3iayiDwPVvWye9MSpmWwzj9WbTXZe3Up/qrA+K+iC/K/JDdsLe8
+I8uDrDbiAVdpZLjhnlHwpp0T2ZJrTQSmEGSjP2v//jKskWPCcSS+nnZPh8w6A6Ge
+SD8RkjM7GRac0F0W7sFCZ5lHZmdnAgMBAAECgYAFNrC+UresDUpaWjwaxWOidDG8
+0fwu/3Lm3Ewg21BlvX8RXQ94jGdNPDj2h27r1pEVlY2p767tFr3WF2qsRZsACJpI
+qO1BaSbmhek6H++Fw3M4Y/YY+JD+t1eEBjJMa+DR5i8Vx3AE8XOdTXmkl/xK4jaB
+EmLYA7POyK+xaDCeEQJBAPJadiYd3k9OeOaOMIX+StCs9OIMniRz+090AJZK4CMd
+jiOJv0mbRy945D/TkcqoFhhScrke9qhgZbgFj11VbDkCQQDZ0aKBPiZdvDMjx8WE
+y7jaltEDINTCxzmjEBZSeqNr14/2PG0X4GkBL6AAOLjEYgXiIvwfpoYE6IIWl3re
+ebCfAkAHxPimrixzVGux0HsjwIw7dl//YzIqrwEugeSG7O2Ukpz87KySOoUks3Z1
+yV2SJqNWskX1Q1Xa/gQkyyDWeCeZAkAbyDBI+ctc8082hhl8WZunTcs08fARM+X3
+FWszc+76J1F2X7iubfIWs6Ndw95VNgd4E2xDATNg1uMYzJNgYvcTAkBoE8o3rKkp
+em2n0WtGh6uXI9IC29tTQGr3jtxLckN/l9KsJ4gabbeKNoes74zdena1tRdfGqUG
+JQbf7qSE3mg2
+-----END PRIVATE KEY-----
+EOF
+
+cat << 'EOF' > /etc/openvpn/easy-rsa/keys/dh.pem
+-----BEGIN DH PARAMETERS-----
+MIIBCAKCAQEA8MUwUyMPJw5khx6y9yI9DoZpq0bFaLP0aLPTGI7AeDBnaukqa4vW
+TXUW5yfvgMkCuWfq2KPc/z1Ck92hhE37EOT3tovVrbWUfNVtDWl1z69JYduznvW1
+iDddNmeTiWLiTPhm63HbeZD61pBqMPQRz4DokPwkSok/BlzzRfAOH1NGFmmBrs/B
+afVpyVA2mO4SxiWznAj/KZLtL6IyT/GPfZLR4umQ1Lz82zO80HPfHQ7UtDSdbjyM
+sndH7WSvxv6+D/cCO1/bGArnpExdTcR4WmaF0ebPDJ9cilXmz+hcGAmcnBj5qP5U
+dbCSvBgUDBm+DjlBZzoVSeHtIe/jPj38MwIBAg==
+-----END DH PARAMETERS-----
+EOF
+
+sed -i 's/ --skip-ssl//g' /etc/openvpn/login/auth_vpn
+sed -i 's/mysql /mysql --skip-ssl /g' /etc/openvpn/login/auth_vpn
+
+dos2unix /etc/openvpn/login/*
+dos2unix /etc/openvpn/*.conf
+
+chown -R nobody:nogroup /etc/openvpn/login/
+chmod +x /etc/openvpn/login/auth_vpn
+chmod +x /etc/openvpn/login/connect.sh
+chmod +x /etc/openvpn/login/disconnect.sh
+
+chmod 755 /etc/openvpn/login/
+chmod 644 /etc/openvpn/server.conf 2>/dev/null
+chmod 644 /etc/openvpn/server2.conf 2>/dev/null
+
+systemctl daemon-reload
+systemctl restart openvpn@server
+systemctl restart openvpn@server2
+
+
+cat << 'EOF' > /etc/haproxy/haproxy.cfg
+global
+    log /dev/log local0
+    log /dev/log local1 notice
+    chroot /var/lib/haproxy
+    user haproxy
+    group haproxy
+    daemon
+    maxconn 65535
+
+defaults
+    log global
+    mode tcp
+    option tcplog
+    option dontlognull
+    retries 3
+    timeout queue 1m
+    timeout connect 10s
+    timeout client 30m
+    timeout server 30m
+
+frontend http_in
+    bind *:8080
+    bind *:8181
+    mode tcp
+    default_backend local_openvpn
+
+backend local_openvpn
+    mode tcp
+    balance roundrobin
+    server openvpn 127.0.0.1:1194 check
+EOF
+
+cat << 'EOF' > /tmp/main.go
+package main
+
+import (
+	"bufio"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+var (
+	listeningAddr = "0.0.0.0"
+	listeningPort = 80
+	pass          = ""
+	defaultHost   = "127.0.0.1:1194"
+	bufSize       = 65536
+	timeout       = 300 * time.Second
+	response      = []byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+)
+
+func main() {
+	flag.StringVar(&listeningAddr, "b", listeningAddr, "Bind Address")
+	flag.IntVar(&listeningPort, "p", listeningPort, "Listening Port")
+	flag.Parse()
+
+	if flag.NArg() > 0 {
+		if p, err := strconv.Atoi(flag.Arg(0)); err == nil {
+			listeningPort = p
+		}
+	}
+
+	bindAddr := fmt.Sprintf("%s:%d", listeningAddr, listeningPort)
+	listener, err := net.Listen("tcp", bindAddr)
+	if err != nil {
+		fmt.Printf("Error starting server: %v\n", err)
+		os.Exit(1)
+	}
+	defer listener.Close()
+
+	fmt.Println("\n:-------GoProxy-------:")
+	fmt.Printf("Listening addr: %s\n", listeningAddr)
+	fmt.Printf("Listening port: %d\n\n", listeningPort)
+	fmt.Println(":---------------------:\n")
+
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigChan
+		fmt.Println("\nStopping server...")
+		listener.Close()
+		os.Exit(0)
+	}()
+
+	for {
+		clientConn, err := listener.Accept()
+		if err != nil {
+			break
+		}
+
+		if tcpConn, ok := clientConn.(*net.TCPConn); ok {
+			tcpConn.SetKeepAlive(true)
+			tcpConn.SetKeepAlivePeriod(3 * time.Minute)
+		}
+
+		go handleConnection(clientConn)
+	}
+}
+
+func handleConnection(client net.Conn) {
+	defer client.Close()
+
+	buffer := make([]byte, bufSize)
+	client.SetReadDeadline(time.Now().Add(10 * time.Second))
+	n, err := client.Read(buffer)
+	if err != nil || n == 0 {
+		return
+	}
+	client.SetReadDeadline(time.Time{})
+
+	headerText := string(buffer[:n])
+
+	hostPort := findHeader(headerText, "X-Real-Host")
+	if hostPort == "" {
+		hostPort = defaultHost
+	}
+
+	split := findHeader(headerText, "X-Split")
+	if split != "" {
+		client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		dummyBuf := make([]byte, bufSize)
+		client.Read(dummyBuf)
+		client.SetReadDeadline(time.Time{})
+	}
+
+	passwd := findHeader(headerText, "X-Pass")
+	if len(pass) != 0 && passwd == pass {
+		methodConnect(client, hostPort)
+	} else if len(pass) != 0 && passwd != pass {
+		client.Write([]byte("HTTP/1.1 400 WrongPass!\r\n\r\n"))
+	} else if strings.HasPrefix(hostPort, "127.0.0.1") || strings.HasPrefix(hostPort, "localhost") {
+		methodConnect(client, hostPort)
+	} else {
+		client.Write([]byte("HTTP/1.1 403 Forbidden!\r\n\r\n"))
+	}
+}
+
+func findHeader(head, headerName string) string {
+	scanner := bufio.NewScanner(strings.NewReader(head))
+	target := strings.ToLower(headerName + ":")
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(strings.ToLower(line), target) {
+			parts := strings.SplitN(line, ":", 2)
+			if len(parts) == 2 {
+				return strings.TrimSpace(parts[1])
+			}
+		}
+	}
+	return ""
+}
+
+func methodConnect(client net.Conn, targetHost string) {
+	if !strings.Contains(targetHost, ":") {
+		targetHost = fmt.Sprintf("%s:443", targetHost)
+	}
+
+	targetConn, err := net.DialTimeout("tcp", targetHost, 10*time.Second)
+	if err != nil {
+		fmt.Printf("Connection: %s - Error connecting to target %s: %v\n", client.RemoteAddr(), targetHost, err)
+		return
+	}
+	defer targetConn.Close()
+
+	if tcpConn, ok := targetConn.(*net.TCPConn); ok {
+		tcpConn.SetKeepAlive(true)
+		tcpConn.SetKeepAlivePeriod(3 * time.Minute)
+	}
+
+	_, err = client.Write(response)
+	if err != nil {
+		return
+	}
+
+	fmt.Printf("Connection: %s - CONNECT %s\n", client.RemoteAddr(), targetHost)
+
+	doProxy(client, targetConn)
+}
+
+func doProxy(client, target net.Conn) {
+	errChan := make(chan error, 2)
+
+	go func() {
+		_, err := io.Copy(target, client)
+		errChan <- err
+	}()
+
+	go func() {
+		_, err := io.Copy(client, target)
+		errChan <- err
+	}()
+
+	select {
+	case <-errChan:
+		return
+	case <-time.After(timeout):
+		return
+	}
+}
+EOF
+
+dos2unix /tmp/main.go
+go build -o /usr/bin/goproxy /tmp/main.go
+chmod +x /usr/bin/goproxy
+rm -f /tmp/main.go
+fuser -k 80/tcp 2>/dev/null
+killall -9 python3 goproxy 2>/dev/null
+
+cat << 'EOF' > /etc/systemd/system/goproxy.service
+[Unit]
+Description=GoProxy Service
+After=network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/goproxy -b 0.0.0.0 -p 80
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat << 'EOM' > /usr/local/bin/db13vpn-monitor.sh
+#!/bin/bash
+service=$1
+ip=$(curl -s --max-time 5 https://api.ipify.org || hostname -I | awk '{print $1}')
+os="$(neofetch os 2>/dev/null)"; os="${os##*: }"
+distro="$(neofetch distro 2>/dev/null)"; distro="${distro##*: }"
+cpu="$(neofetch cpu --cpu_speed on --cpu_cores off 2>/dev/null)"; cpu="${cpu##*: }"
+memory="$(neofetch memory 2>/dev/null)"; memory="${memory##*: }"
+disk="$(neofetch disk 2>/dev/null)"; disk="${disk##*: }"
+uptime="$(neofetch uptime 2>/dev/null)"; uptime="${uptime##*: }"
+
+[ -f /root/.ports ] && . /root/.ports
+
+ssh_port=${ssh_port:-22}
+dropbear_port=${dropbear_port:-22}
+socket_port=${socket_port:-80}
+squid_port=${squid_port:-3128}
+ssh_ssl_port=${ssh_ssl_port:-443}
+dropbear_ssl_port=${dropbear_ssl_port:-442}
+
+[ -f /root/.db-base ] && . /root/.db-base
+[ -f /etc/openvpn/login/config.sh ] && . /etc/openvpn/login/config.sh
+
+DB_USE="${DB:-$DB_NAME}"
+USER_USE="${USER:-$DB_USER}"
+PASS_USE="${PASS:-$DB_PASS}"
+HOST_USE="${HOST:-$DB_HOST}"
+
+run_mysql() {
+    MYSQL_PWD="$PASS_USE" mysql --skip-ssl -u "$USER_USE" -D "$DB_USE" -h "$HOST_USE" "$@"
+}
+
+clean_cpu="${cpu//\'/}"
+clean_distro="${distro//\'/}"
+clean_os="${os//\'/}"
+clean_uptime="${uptime//\'/}"
+
+if [[ $service == "openvpn" ]] || [[ $service == "aio" ]]; then
+    while true; do
+        bandwidth=$(vnstat --oneline 2>/dev/null | cut -d ";" -f 15)
+        clean_bw="${bandwidth//\'/}"
+
+        tcpovpn=$(systemctl is-active openvpn@server2.service 2>/dev/null)
+        udpovpn=$(systemctl is-active openvpn@server.service 2>/dev/null)
+        udphysteria=$(systemctl is-active hysteria-server.service 2>/dev/null)
+        slowdns=$(systemctl is-active server-sldns.service 2>/dev/null)
+        sshd=$(systemctl is-active sshd 2>/dev/null)
+        dropbear=$(systemctl is-active dropbear 2>/dev/null)
+        squid=$(systemctl is-active haproxy 2>/dev/null)
+        ssl=$(systemctl is-active stunnel4 2>/dev/null)
+        goproxy=$(systemctl is-active goproxy 2>/dev/null)
+
+        ovpn_online_users=""
+        for logfile in /etc/openvpn/server/tcpclient.log /etc/openvpn/server/udpclient.log /var/log/openvpn/openvpn-status.log /var/log/openvpn-status.log; do
+            if [ -f "$logfile" ]; then
+                users_from_log=$(awk -F',' '
+                    /^Common Name,/ {in_clients=1; next}
+                    /^ROUTING TABLE/ || /^GLOBAL STATS/ || /^END/ {in_clients=0}
+                    in_clients && NF>=4 && $1!="" && $1!="Common Name" && $1!="UNDEF" {print $1}
+                ' "$logfile" 2>/dev/null)
+                if [ -z "$users_from_log" ]; then
+                    users_from_log=$(awk -F',' '/^CLIENT_LIST,/ {print $2}' "$logfile" 2>/dev/null)
+                fi
+                ovpn_online_users="$ovpn_online_users $users_from_log"
+            fi
+        done
+
+        ovpn_online_list=$(echo "$ovpn_online_users" | xargs -n1 2>/dev/null | grep -vE '^(|Common Name|UNDEF|root|nobody|daemon|NULL)$' | sort -u)
+        totalovpn=$(echo "$ovpn_online_list" | grep -v '^$' | wc -l)
+        [[ "$totalovpn" =~ ^[0-9]+$ ]] || totalovpn=0
+
+        active_ssh_users=$(ps aux | grep -iE 'sshd:|dropbear' | grep -v grep | awk '{print $1}' | grep -vE 'root|nobody|daemon' | sort -u)
+
+        hysteria_port=${hysteria_port:-5666}
+
+        hysteria_v1_online=0
+        hysteria_active_users=""
+        if [ "$udphysteria" = "active" ]; then
+            if command -v curl >/dev/null 2>&1; then
+                metrics=$(curl -s --max-time 2 http://127.0.0.1:5665/metrics 2>/dev/null)
+                if [ -n "$metrics" ]; then
+                    auth_tokens=$(echo "$metrics" | grep -E 'hysteria_active_conn\{auth="[^"]+"\}' | awk '$2>0 {print $1}' | sed -E 's/.*auth="([^"]+)".*/\1/')
+                    for token in $auth_tokens; do
+                        decoded=$(echo "$token" | base64 -d 2>/dev/null)
+                        u=$(echo "$decoded" | cut -d':' -f1)
+                        if [ -n "$u" ]; then
+                            hysteria_active_users="$hysteria_active_users $u"
+                        fi
+                    done
+                fi
+            fi
+
+            hysteria_user_count=$(echo "$hysteria_active_users" | xargs -n1 2>/dev/null | grep -v '^$' | sort -u | wc -l)
+            if [ "$hysteria_user_count" -gt 0 ]; then
+                hysteria_v1_online=$hysteria_user_count
+            else
+                hysteria_v1_online=$(ss -un 2>/dev/null | awk -v p=":$hysteria_port" '$5 ~ (p"$") && $1 != "UNCONN" {c++} END {print c+0}')
+            fi
+        fi
+
+        total_hysteria=$hysteria_v1_online
+
+        xray_active_users=""
+        if [ -f /var/log/xray/access.log ]; then
+            xray_active_users=$(tail -n 100 /var/log/xray/access.log 2>/dev/null | grep 'accepted' | sed -n 's/.*email:[[:space:]]*"\?\([^[:space:]"]*\)"\?.*/\1/p' | grep -vE '^(|-)$' | sort -u)
+        fi
+
+        target_ip="${ip:-0.0.0.0}"
+        if [ "$target_ip" = "0.0.0.0" ] || [ -z "$ip" ]; then
+            total_dropbear=$(netstat -natp 2>/dev/null | grep ":$dropbear_port " | grep "ESTABLISHED" | grep "dropbear" | wc -l)
+        else
+            total_dropbear=$(netstat -natp 2>/dev/null | awk "/$ip:$dropbear_port/ && /ESTABLISHED/ && /dropbear/" | wc -l)
+        fi
+        totalssh=$total_dropbear
+
+        run_mysql -e "UPDATE server_list SET cpu_model='$clean_cpu', distro='$clean_distro', memory='$memory', uptime='$clean_uptime', disk='$disk', bandwidth='$clean_bw', os='$clean_os', proto='$service', tcpssl='$tcp_ssl_port', udpssl='$udp_ssl_port', tcp_status='$tcpovpn', hysteria_status='$udphysteria', ssh_online='$totalssh', slowdns_status='$slowdns', ssh_status='$sshd', dropbear_status='$dropbear', udp_status='$udpovpn', ssl_status='$ssl', squid_status='$squid', socket_status='$goproxy', socket='$socket_port', tcp='$tcp_port', udp='$udp_port', hysteria_port='$hysteria_port', slowdns_port='$slowdns_port', ssh_port='$ssh_port', dropbear_port='$dropbear_port', squid='$squid_port', online='$totalovpn', hysteria_online='$total_hysteria' WHERE server_ip='$ip' OR server_ip='127.0.0.1'" 2>/dev/null
+
+        current_time=$(date '+%Y-%m-%d %H:%M:%S')
+        current_ts=$(date +%s)
+        all_online_users=$(echo "$active_ssh_users $ovpn_online_list $hysteria_active_users $xray_active_users" | xargs -n1 2>/dev/null | grep -vE '^(|Common Name|UNDEF|root|nobody|daemon|NULL)$' | sort -u)
+
+        if [ -z "$all_online_users" ]; then
+            run_mysql -e "UPDATE users SET is_connected = 0, device_connected = 0, login_status = 'offline' WHERE active_address = '$ip';" 2>/dev/null
+            run_mysql -e "UPDATE bandwidth_logs SET status = 'offline', time_out = '$current_time' WHERE status = 'online' AND (server_ip = '$ip' OR server_ip IS NULL);" 2>/dev/null
+        else
+            in_users=""
+            for u in $all_online_users; do
+                safe_u="${u//\'/''}"
+                if [ -z "$in_users" ]; then
+                    in_users="'$safe_u'"
+                else
+                    in_users="$in_users, '$safe_u'"
+                fi
+            done
+
+            run_mysql -e "UPDATE users SET is_connected = 0, device_connected = 0, login_status = 'offline' WHERE active_address = '$ip' AND user_name NOT IN ($in_users);" 2>/dev/null
+            run_mysql -e "UPDATE users SET is_connected = 1, device_connected = 1, is_activated = 1, login_status = 'online', active_address = '$ip', active_date = IF(active_date IS NULL OR active_date='0000-00-00 00:00:00', '$current_time', active_date), last_active_time = '$current_time' WHERE user_name IN ($in_users);" 2>/dev/null
+            run_mysql -e "UPDATE bandwidth_logs SET status = 'offline', time_out = '$current_time' WHERE status = 'online' AND username NOT IN ($in_users);" 2>/dev/null
+        fi
+
+        for u in $all_online_users; do
+            if [ -n "$u" ] && [ "$u" != "root" ] && [ "$u" != "NULL" ]; then
+                bytes_rx=0
+                bytes_tx=0
+                user_ip="$ip"
+                proto_name="OpenVPN"
+
+                for logfile in /etc/openvpn/server/tcpclient.log /etc/openvpn/server/udpclient.log /var/log/openvpn/openvpn-status.log /var/log/openvpn-status.log; do
+                    if [ -f "$logfile" ]; then
+                        line=$(awk -F',' -v target="$u" '
+                            /^Common Name,/ {in_clients=1; next}
+                            /^ROUTING TABLE/ || /^GLOBAL STATS/ || /^END/ {in_clients=0}
+                            in_clients && $1==target {print $0}
+                        ' "$logfile" 2>/dev/null | tail -n 1)
+                        if [ -n "$line" ]; then
+                            rx=$(echo "$line" | awk -F',' '{print $3}' | tr -dc '0-9')
+                            tx=$(echo "$line" | awk -F',' '{print $4}' | tr -dc '0-9')
+                            real_ip=$(echo "$line" | awk -F',' '{print $2}' | cut -d':' -f1)
+                            [[ "$rx" =~ ^[0-9]+$ ]] || rx=0
+                            [[ "$tx" =~ ^[0-9]+$ ]] || tx=0
+                            bytes_rx=$((bytes_rx + rx))
+                            bytes_tx=$((bytes_tx + tx))
+                            [ -n "$real_ip" ] && user_ip="$real_ip"
+                        fi
+                    fi
+                done
+
+                if [ "$bytes_rx" -eq 0 ] && [ "$bytes_tx" -eq 0 ] && [ -n "$metrics" ]; then
+                    u_lower=$(echo "$u" | tr '[:upper:]' '[:lower:]')
+                    u_lines=$(echo "$metrics" | grep -E 'auth="' | while read -r mline; do
+                        token=$(echo "$mline" | sed -E 's/.*auth="([^"]+)".*/\1/')
+                        [ -z "$token" ] && continue
+                        u_dec=$(echo "$token" | base64 -d 2>/dev/null | cut -d':' -f1)
+                        u_dec_lower=$(echo "$u_dec" | tr '[:upper:]' '[:lower:]')
+                        if [ "$u_dec_lower" = "$u_lower" ]; then
+                            echo "$mline"
+                        fi
+                    done)
+
+                    if [ -n "$u_lines" ]; then
+                        rx_h=$(echo "$u_lines" | grep -E 'rx_bytes|bytes_rx|recv|received' | awk '{sum+=$2} END {print sum+0}')
+                        tx_h=$(echo "$u_lines" | grep -E 'tx_bytes|bytes_tx|sent' | awk '{sum+=$2} END {print sum+0}')
+                        [[ "$rx_h" =~ ^[0-9]+$ ]] || rx_h=0
+                        [[ "$tx_h" =~ ^[0-9]+$ ]] || tx_h=0
+                        if [ "$rx_h" -gt 0 ] || [ "$tx_h" -gt 0 ]; then
+                            bytes_rx=$rx_h
+                            bytes_tx=$tx_h
+                            proto_name="Hysteria"
+                        fi
+                    fi
+                fi
+
+                total_bytes=$((bytes_rx + bytes_tx))
+                safe_u="${u//\'/''}"
+
+                if [ "$total_bytes" -gt 0 ]; then
+                    bw_exists=$(run_mysql -sN -e "SELECT COUNT(*) FROM bandwidth_logs WHERE username='$safe_u' AND status='online';" 2>/dev/null)
+                    if [ "${bw_exists:-0}" -gt 0 ]; then
+                        run_mysql -e "UPDATE bandwidth_logs SET bytes_received = $bytes_rx, bytes_sent = $bytes_tx, bandwidth = $total_bytes, time = '$current_time' WHERE username = '$safe_u' AND status = 'online';" 2>/dev/null
+                    else
+                        run_mysql -e "INSERT INTO bandwidth_logs (server, server_ip, server_port, since_connected, username, ipaddress, bytes_received, bytes_sent, bandwidth, time, time_in, status, timestamp, category) VALUES ('$proto_name', '$ip', '${hysteria_port:-5666}', '$current_time', '$safe_u', '$user_ip', $bytes_rx, $bytes_tx, $total_bytes, '$current_time', '$current_time', 'online', '$current_ts', 'premium');" 2>/dev/null
+                    fi
+
+                    run_mysql -e "UPDATE users SET bandwidth = IFNULL(bandwidth, 0) + $total_bytes WHERE user_name = '$safe_u';" 2>/dev/null
+                fi
+            fi
+        done
+
+        sleep 15
+    done
+fi
+EOM
+
+wget "$BASE_URL/debian13/ws" -O /etc/.ws
+wget "$BASE_URL/debian13/hysteria" -O /etc/.hysteria
+
+dos2unix /usr/local/bin/db13vpn-monitor.sh
+chmod +x /usr/local/bin/db13vpn-monitor.sh
+chmod +x /etc/.ws
+chmod +x /etc/.hysteria 
+
+systemctl daemon-reload
+systemctl enable goproxy
+systemctl restart goproxy
+systemctl restart haproxy
+systemctl enable haproxy
+
+mkdir -p /etc/stunnel
+openssl req -new -x509 -days 365 -nodes -out /etc/stunnel/stunnel.pem -keyout /etc/stunnel/stunnel.pem -newkey rsa:2048 -subj "/CN=stunnel"
+chmod 600 /etc/stunnel/stunnel.pem
+
+cat << 'EOF' > /etc/stunnel/stunnel.conf
+pid = /var/run/stunnel4.pid
+cert = /etc/stunnel/stunnel.pem
+key = /etc/stunnel/stunnel.pem
+client = no
+socket = l:TCP_NODELAY=1
+socket = r:TCP_NODELAY=1
+
+[openvpn-tcp]
+connect = 127.0.0.1:1194
+accept = 0.0.0.0:443
+
+[openvpn-udp]
+connect = 127.0.0.1:110
+accept = 0.0.0.0:444
+EOF
+
+wget -N --no-check-certificate -q -O ~/install_server.sh "$BASE_URL/install_server.sh"
+chmod +x ~/install_server.sh
+~/install_server.sh --version v1.3.5
+
+rm -f /etc/hysteria/config.json
+
+    cat << 'EOF' > /etc/hysteria/config.json
+{
+  "listen": ":5666",
+  "cert": "/etc/openvpn/easy-rsa/keys/server.crt",
+  "key": "/etc/openvpn/easy-rsa/keys/server.key",
+  "up_mbps": 100,
+  "down_mbps": 100,
+  "disable_udp": false,
+  "obfs": "mediatekvpn",
+  "auth": {
+    "mode": "external",
+    "config": {
+      "cmd": "/etc/hysteria/.auth.sh"
+    }
+  },
+  "prometheus_listen": ":5665",
+  "recv_window_conn": 16777216,
+  "recv_window_client": 16777216
+}
+EOF
+
+    sed -i "s|mediatekvpn|$OBFS|g" /etc/hysteria/config.json
+
+    cat << 'EOM' > /etc/hysteria/.auth.sh
+#!/bin/bash
+if [ -f /etc/openvpn/login/config.sh ]; then
+    . /etc/openvpn/login/config.sh
+fi
+
+if [ $# -ne 4 ]; then
+    echo "invalid number of arguments"
+    exit 1
+fi
+
+ADDR=$1
+AUTH=$2
+SEND=$3
+RECV=$4
+
+USERNAME=$(echo "$AUTH" | cut -d ":" -f 1)
+PASSWORD=$(echo "$AUTH" | cut -d ":" -f 2)
+
+SERVER_IP=$(curl -s https://api.ipify.org || hostname -I | awk '{print $1}')
+
+Query="SELECT user_name FROM users WHERE user_name='$USERNAME' AND auth_vpn=md5('$PASSWORD') AND is_freeze='0' AND duration > 0"
+user_name=$(mysql -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -sN -e "$Query" 2>/dev/null)
+
+if [ "$user_name" != "" ] && [ "$user_name" = "$USERNAME" ]; then
+    mysql -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -e "UPDATE users SET is_connected='1', device_connected='1', is_activated='1', login_status='online', active_address='$SERVER_IP', last_active_time=NOW() WHERE user_name='$USERNAME';" 2>/dev/null
+
+    echo "user : $USERNAME"
+    echo 'authentication ok.'
+    exit 0
+else
+    echo 'authentication failed.'
+    exit 1
+fi
+EOM
+
+    chmod 644 /etc/hysteria/config.json
+    chmod 755 /etc/hysteria/.auth.sh
+
+    sysctl -w net.core.rmem_max=16777216
+    sysctl -w net.core.wmem_max=16777216
+    
+if [ ! -f /etc/sysctl.conf ]; then
+    touch /etc/sysctl.conf
+fi
+
+if ! grep -q "net.core.rmem_max" /etc/sysctl.conf; then
+    echo "net.core.rmem_max=16777216" >> /etc/sysctl.conf
+    echo "net.core.wmem_max=16777216" >> /etc/sysctl.conf
+    sysctl -p &>/dev/null
+fi
+
+    if [ -n "$BASE_URL" ]; then
+        wget -q -O /usr/bin/badvpn-udpgw "$BASE_URL/badvpn-udpgw64"
+        chmod +x /usr/bin/badvpn-udpgw
+    fi
+
+sed -i 's/ENABLED=0/ENABLED=1/g' /etc/default/stunnel4
+systemctl unmask stunnel4 2>/dev/null
+systemctl enable stunnel4
+systemctl restart stunnel4
+systemctl enable hysteria-server.service
+systemctl start hysteria-server.service
+systemctl enable openvpn@server.service
+systemctl start openvpn@server.service
+systemctl enable openvpn@server2.service
+systemctl start openvpn@server2.service
+
+
+cat << 'EOF' > /etc/systemd/system/dexter.service
+[Unit]
+Description=firenet service
+Documentation=http://mediatekvpn.com
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /etc/rc.local
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat << 'EOF' > /etc/systemd/system/vpn-monitor.service
+[Unit]
+Description=OpenVPN and AIO Monitor Service
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/db13vpn-monitor.sh openvpn
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+rm -rf /etc/rc.local
+cat << 'EOF' > /etc/rc.local
+#!/bin/sh -e
+service ufw stop
+iptables-restore < /etc/iptables/rules.v4
+ip6tables-restore < /etc/iptables/rules.v6
+sysctl -p
+service stunnel4 restart
+systemctl restart hysteria-server.service
+systemctl restart openvpn@server.service
+systemctl restart openvpn@server2.service
+ps x | grep "udpvpn" | grep -v "grep" || screen -dmS udpvpn /usr/bin/badvpn-udpgw --listen-addr 127.0.0.1:7300 --max-clients 10000 --max-connections-for-client 10 --client-socket-sndbuf 10000
+screen -dmS webinfo php -S 0.0.0.0:5623 -t /root/.web/
+exit 0
+EOF
+
+sudo chmod +x /etc/rc.local
+systemctl daemon-reload
+sudo systemctl enable dexter
+sudo systemctl start dexter.service
+sudo systemctl enable --now vpn-monitor.service
+
+mkdir -m 777 /root/.web
+echo "Made with love by: MediatekVpn Developer... " >> /root/.web/index.php
+
+cat << EOF > /root/.ports
+tcp_port=1194
+udp_port=110
+socket_port=80
+squid_port=8080
+hysteria_port=5666
+tcp_ssl_port=443
+udp_ssl_port=444
+EOF
+
+(crontab -l 2>/dev/null; cat << 'EOF'
+*/5 * * * * systemctl is-active --quiet openvpn-server@server || systemctl restart openvpn-server@server
+*/5 * * * * systemctl is-active --quiet openvpn-server@server2 || systemctl restart openvpn-server@server2
+*/5 * * * * systemctl is-active --quiet goproxy || systemctl restart goproxy
+*/5 * * * * systemctl is-active --quiet stunnel4 || systemctl restart stunnel4
+*/10 * * * * /bin/bash /etc/.ws >/dev/null 2>&1
+*/10 * * * * /bin/bash /etc/.hysteria >/dev/null 2>&1
+EOF
+) | crontab -
+
+echo -e "\n========================================="
+echo "        INSTALLATION SUCCESSFUL!         "
+echo "========================================="
+echo "System Optimized & Debian 13 Compatibility Fixed."
+history -c
+rm -f /usr/local/etc/.system
+echo 'Server will secure this server and reboot after 5 seconds'
+sleep 5
+reboot
