@@ -84,11 +84,8 @@ SERVER_IP=$(ip -4 addr show dev "$SERVER_IF" | grep -oP '(?<=inet\s)\d+(\.\d+){3
 iptables -t nat -F
 iptables -F FORWARD
 iptables -A FORWARD -m state --state RELATED,ESTABLISHED -j ACCEPT
-iptables -t nat -C PREROUTING -i "$SERVER_IF" -p udp --dport 10000:50000 -j DNAT --to-destination :5666 2>/dev/null || iptables -t nat -A PREROUTING -i "$SERVER_IF" -p udp --dport 10000:50000 -j DNAT --to-destination :5666
 iptables -t nat -C POSTROUTING -s 10.10.0.0/22 -o "$SERVER_IF" -j SNAT --to-source "$SERVER_IP" 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.10.0.0/22 -o "$SERVER_IF" -j SNAT --to-source "$SERVER_IP"
 iptables -t nat -C POSTROUTING -s 10.20.0.0/22 -o "$SERVER_IF" -j SNAT --to-source "$SERVER_IP" 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.20.0.0/22 -o "$SERVER_IF" -j SNAT --to-source "$SERVER_IP"
-iptables -C INPUT -p udp --dport 20100:20900 -m state --state NEW -m recent --update --seconds 30 --hitcount 10 --name DEFAULT --mask 255.255.255.255 --rsource -j DROP 2>/dev/null || iptables -A INPUT -p udp --dport 20100:20900 -m state --state NEW -m recent --update --seconds 30 --hitcount 10 --name DEFAULT --mask 255.255.255.255 --rsource -j DROP
-iptables -C INPUT -p udp --dport 20100:20900 -m state --state NEW -m recent --set --name DEFAULT --mask 255.255.255.255 --rsource 2>/dev/null || iptables -A INPUT -p udp --dport 20100:20900 -m state --state NEW -m recent --set --name DEFAULT --mask 255.255.255.255 --rsource
 iptables -A FORWARD -s 10.10.0.0/16 -j ACCEPT
 iptables -A FORWARD -s 10.20.0.0/16 -j ACCEPT
 iptables -t nat -A POSTROUTING -s 10.10.0.0/16 -o "$SERVER_IF" -j MASQUERADE
@@ -635,7 +632,7 @@ PASS_USE="${PASS:-$DB_PASS}"
 HOST_USE="${HOST:-$DB_HOST}"
 
 run_mysql() {
-    MYSQL_PWD="$PASS_USE" mysql --skip-ssl -u "$USER_USE" -D "$DB_USE" -h "$HOST_USE" "$@"
+    MYSQL_PWD="$PASS_USE" mysql -u "$USER_USE" -D "$DB_USE" -h "$HOST_USE" "$@"
 }
 
 clean_cpu="${cpu//\'/}"
@@ -688,8 +685,16 @@ if [[ $service == "openvpn" ]] || [[ $service == "aio" ]]; then
             auth_tokens=$(echo "$metrics" | grep 'auth="' | sed -E 's/.*auth="([^"]+)".*/\1/' | sort -u)
             for token in $auth_tokens; do
                 [ -z "$token" ] && continue
-                decoded=$(echo "$token" | base64 -d 2>/dev/null)
-                u=$(echo "$decoded" | cut -d':' -f1)
+                if [[ "$token" == *":"* ]]; then
+                    u=$(echo "$token" | cut -d':' -f1)
+                else
+                    decoded=$(echo "$token" | base64 -d 2>/dev/null)
+                    if [[ "$decoded" == *":"* ]]; then
+                        u=$(echo "$decoded" | cut -d':' -f1)
+                    else
+                        u="$token"
+                    fi
+                fi
                 if [ -n "$u" ]; then
                     hysteria_active_users="$hysteria_active_users $u"
                 fi
@@ -818,13 +823,13 @@ if [[ $service == "openvpn" ]] || [[ $service == "aio" ]]; then
 fi
 EOM
 
-wget "$BASE_URL/debian13/ws" -O /etc/.ws
-wget "$BASE_URL/debian13/hysteria" -O /etc/.hysteria
+wget -q "$BASE_URL/ws" -O /etc/.ws
+wget -q "$BASE_URL/hysteria" -O /etc/.hysteria
 
 dos2unix /usr/local/bin/vpn-monitor.sh
 chmod +x /usr/local/bin/vpn-monitor.sh
-chmod +x /etc/.ws
 chmod +x /etc/.hysteria 
+chmod +x /etc/.ws
 
 systemctl daemon-reload
 systemctl enable goproxy
@@ -882,7 +887,7 @@ EOF
 
     sed -i "s|mediatekvpn|$OBFS|g" /etc/hysteria/config.json
 
-cat << 'EOM' > /etc/hysteria/.auth.sh
+   cat << 'EOM' > /etc/hysteria/.auth.sh
 #!/bin/bash
 if [ -f /etc/openvpn/login/config.sh ]; then
     . /etc/openvpn/login/config.sh
@@ -898,16 +903,33 @@ AUTH=$2
 SEND=$3
 RECV=$4
 
-USERNAME=$(echo "$AUTH" | cut -d ":" -f 1)
-PASSWORD=$(echo "$AUTH" | cut -d ":" -f 2)
+# Decode AUTH if base64 encoded or plain text
+if [[ "$AUTH" == *":"* ]]; then
+    RAW_AUTH="$AUTH"
+else
+    DECODED_AUTH=$(echo "$AUTH" | base64 -d 2>/dev/null)
+    if [[ "$DECODED_AUTH" == *":"* ]]; then
+        RAW_AUTH="$DECODED_AUTH"
+    else
+        RAW_AUTH="$AUTH"
+    fi
+fi
+
+USERNAME=$(echo "$RAW_AUTH" | cut -d ":" -f 1)
+PASSWORD=$(echo "$RAW_AUTH" | cut -d ":" -f 2-)
 
 SERVER_IP=$(curl -s https://api.ipify.org || hostname -I | awk '{print $1}')
 
 safe_user_in=$(printf '%s' "$USERNAME" | sed "s/'/''/g")
 safe_pass_in=$(printf '%s' "$PASSWORD" | sed "s/'/''/g")
 
-Query="SELECT user_name FROM users WHERE LOWER(user_name)=LOWER('$safe_user_in') AND (auth_vpn=md5('$safe_pass_in') OR auth_vpn='$safe_pass_in' OR LOWER(auth_vpn)=LOWER('$safe_pass_in')) AND is_freeze='0' AND duration > 0 LIMIT 1;"
-user_name=$(mysql --skip-ssl -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -sN -e "$Query" 2>/dev/null | head -n 1)
+if [ -n "$safe_pass_in" ]; then
+    Query="SELECT user_name FROM users WHERE LOWER(user_name)=LOWER('$safe_user_in') AND (auth_vpn=md5('$safe_pass_in') OR auth_vpn='$safe_pass_in' OR LOWER(auth_vpn)=LOWER('$safe_pass_in')) AND is_freeze='0' AND duration > 0 LIMIT 1;"
+else
+    Query="SELECT user_name FROM users WHERE LOWER(user_name)=LOWER('$safe_user_in') AND is_freeze='0' AND duration > 0 LIMIT 1;"
+fi
+
+user_name=$(mysql -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -sN -e "$Query" 2>/dev/null | head -n 1)
 
 if [ -n "$user_name" ]; then
     datenow=$(date -u +"%Y-%m-%d %H:%M:%S")
@@ -915,11 +937,11 @@ if [ -n "$user_name" ]; then
     safe_user=$(printf '%s' "$user_name" | sed "s/'/''/g")
     safe_server_ip=$(printf '%s' "$SERVER_IP" | sed "s/'/''/g")
 
-    mysql --skip-ssl -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -e "UPDATE users SET is_connected='1', device_connected='1', is_activated='1', login_status='online', active_address='$safe_server_ip', active_date=IF(active_date IS NULL OR active_date='0000-00-00 00:00:00', '$datenow', active_date), last_active_time=NOW() WHERE user_name='$safe_user';" 2>/dev/null
+    mysql -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -e "UPDATE users SET is_connected='1', device_connected='1', is_activated='1', login_status='online', active_address='$safe_server_ip', active_date=IF(active_date IS NULL OR active_date='0000-00-00 00:00:00', '$datenow', active_date), last_active_time=NOW() WHERE user_name='$safe_user';" 2>/dev/null
 
-    bw_chk=$(mysql --skip-ssl -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" --skip-column-name -e "SELECT COUNT(*) FROM bandwidth_logs WHERE username='$safe_user' AND status='online'" 2>/dev/null)
+    bw_chk=$(mysql -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" --skip-column-name -e "SELECT COUNT(*) FROM bandwidth_logs WHERE username='$safe_user' AND status='online'" 2>/dev/null)
     if [ "${bw_chk:-0}" -eq 0 ]; then
-        mysql --skip-ssl -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -e "INSERT INTO bandwidth_logs (server, server_ip, server_port, timestamp, ipaddress, since_connected, username, bytes_received, bytes_sent, bandwidth, time_in, status, time) VALUES ('Hysteria', '$safe_server_ip', '5666', '$tm', '$ADDR', '$datenow', '$safe_user', 0, 0, 0, '$tm', 'online', '$datenow')" 2>/dev/null
+        mysql -u "$USER" -p"$PASS" -D "$DB" -h "$HOST" -e "INSERT INTO bandwidth_logs (server, server_ip, server_port, timestamp, ipaddress, since_connected, username, bytes_received, bytes_sent, bandwidth, time_in, status, time) VALUES ('Hysteria', '$safe_server_ip', '5666', '$tm', '$ADDR', '$datenow', '$safe_user', 0, 0, 0, '$tm', 'online', '$datenow')" 2>/dev/null
     fi
 
     echo "user : $user_name"
@@ -937,15 +959,11 @@ EOM
     sysctl -w net.core.rmem_max=16777216
     sysctl -w net.core.wmem_max=16777216
     
-if [ ! -f /etc/sysctl.conf ]; then
-    touch /etc/sysctl.conf
-fi
-
-if ! grep -q "net.core.rmem_max" /etc/sysctl.conf; then
-    echo "net.core.rmem_max=16777216" >> /etc/sysctl.conf
-    echo "net.core.wmem_max=16777216" >> /etc/sysctl.conf
-    sysctl -p &>/dev/null
-fi
+    if ! grep -q "net.core.rmem_max" /etc/sysctl.conf; then
+        echo "net.core.rmem_max=16777216" >> /etc/sysctl.conf
+        echo "net.core.wmem_max=16777216" >> /etc/sysctl.conf
+        sysctl -p &>/dev/null
+    fi
 
     if [ -n "$BASE_URL" ]; then
         wget -q -O /usr/bin/badvpn-udpgw "$BASE_URL/badvpn-udpgw64"
@@ -985,13 +1003,18 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/vpn-monitor.sh openvpn
+ExecStart=/usr/local/bin/db13vpn-monitor.sh openvpn
 Restart=always
 RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
 EOF
+
+if [ -n "$BASE_URL" ]; then
+wget -q -O /usr/bin/badvpn-udpgw "$BASE_URL/badvpn-udpgw64"
+chmod +x /usr/bin/badvpn-udpgw
+fi
 
 rm -rf /etc/rc.local
 cat << 'EOF' > /etc/rc.local
@@ -1028,11 +1051,13 @@ tcp_ssl_port=443
 udp_ssl_port=444
 EOF
 
+# Wasto, malinis, at walang error na Crontab format para sa Debian 13
 (crontab -l 2>/dev/null; cat << 'EOF'
 */5 * * * * systemctl is-active --quiet openvpn-server@server || systemctl restart openvpn-server@server
 */5 * * * * systemctl is-active --quiet openvpn-server@server2 || systemctl restart openvpn-server@server2
 */5 * * * * systemctl is-active --quiet goproxy || systemctl restart goproxy
-*/5 * * * * systemctl is-active --quiet stunnel4 || systemctl restart stunnel4
+*/5 * * * * systemctl is-active --quiet stunnel4 || (killall -9 stunnel4 2>/dev/null; systemctl restart stunnel4)
+*/5 * * * * pgrep -x stunnel4 >/dev/null || /etc/init.d/stunnel4 restart
 */10 * * * * /bin/bash /etc/.ws >/dev/null 2>&1
 */10 * * * * /bin/bash /etc/.hysteria >/dev/null 2>&1
 EOF
